@@ -1,6 +1,9 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using MF.Toolkit.Interfaces.Library;
 using Metaphor.DifficultyRewards.Configuration;
+using Reloaded.Hooks.Definitions;
+using Reloaded.Hooks.Definitions.Enums;
 using Reloaded.Mod.Interfaces;
 using SharedScans.Interfaces;
 using static MF.Toolkit.Interfaces.Library.MetaphorDefinitions;
@@ -8,48 +11,135 @@ using static MF.Toolkit.Interfaces.Library.MetaphorDefinitions;
 namespace Metaphor.DifficultyRewards.Rewards;
 
 /// <summary>
-/// Hooks Metaphor script reward APIs published by MF.Toolkit via SharedScans
-/// and scales combat payouts by difficulty.
+/// Multiplies battle rewards by hooking the same native sites community CE trainers use.
+/// Combat EXP/money/MAG do not go through Metaphor script wrappers (Exp_Add_*, AddMoney).
 /// </summary>
-internal sealed class RewardsService
+internal sealed unsafe class RewardsService
 {
     public const string Owner = "Metaphor.DifficultyRewards";
 
     private readonly ILogger _logger;
     private readonly IMetaphorLibrary _library;
+    private readonly IReloadedHooks _hooks;
     private Config _config;
 
-    private readonly HookContainer<AddMoney> _addMoney;
-    private readonly HookContainer<AddMag> _addMag;
-    private readonly HookContainer<Exp_Add_Character_Hero> _expHero;
-    private readonly HookContainer<Exp_Add_Character_All> _expAll;
-    private readonly HookContainer<Exp_Add_Class_Category_Hero> _aexpHero;
-    private readonly HookContainer<Exp_Add_Class_Category_All> _aexpAll;
-    private readonly HookContainer<AddBagItem> _addBagItem;
     private readonly HookContainer<SeqCallBattle> _seqCallBattle;
+
+    private IHook<AddCharacterExpNative>? _characterExpHook;
+    private IHook<AddArchetypeExpNative>? _archetypeExpHook;
+    private IAsmHook? _moneyAsmHook;
+    private IAsmHook? _magAsmHook;
+    private IReverseWrapper<ScaleSignedDelta>? _moneyScaleWrapper;
+    private IReverseWrapper<ScaleSignedDelta>? _magScaleWrapper;
 
     private readonly Stopwatch _postBattleGrace = new();
     private bool _seenBattle;
+    private int _hooksReady;
 
-    public RewardsService(ISharedScans scans, IMetaphorLibrary library, ILogger logger, Config config)
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int ScaleSignedDelta(int amount);
+
+    private delegate void AddCharacterExpNative(nint actor, int amount, byte flag);
+    private delegate void AddArchetypeExpNative(nint a, nint b, int amount, byte flag);
+
+    public RewardsService(
+        ISharedScans scans,
+        IMetaphorLibrary library,
+        IReloadedHooks hooks,
+        ILogger logger,
+        Config config)
     {
         _library = library;
+        _hooks = hooks;
         _logger = logger;
         _config = config;
 
-        _addMoney = scans.CreateHook<AddMoney>(AddMoneyImpl, Owner);
-        _addMag = scans.CreateHook<AddMag>(AddMagImpl, Owner);
-        _expHero = scans.CreateHook<Exp_Add_Character_Hero>(ExpAddCharacterHeroImpl, Owner);
-        _expAll = scans.CreateHook<Exp_Add_Character_All>(ExpAddCharacterAllImpl, Owner);
-        _aexpHero = scans.CreateHook<Exp_Add_Class_Category_Hero>(ExpAddClassHeroImpl, Owner);
-        _aexpAll = scans.CreateHook<Exp_Add_Class_Category_All>(ExpAddClassAllImpl, Owner);
-        _addBagItem = scans.CreateHook<AddBagItem>(AddBagItemImpl, Owner);
         _seqCallBattle = scans.CreateHook<SeqCallBattle>(SeqCallBattleImpl, Owner);
 
-        _logger.WriteLine($"[{Owner}] Hooks registered. Waiting for MF.Toolkit SharedScans broadcasts…");
+        scans.AddScan(nameof(AddCharacterExpNative), NativePatterns.CharacterExp);
+        scans.CreateListener(nameof(AddCharacterExpNative), OnCharacterExpFound);
+
+        scans.AddScan(nameof(AddArchetypeExpNative), NativePatterns.ArchetypeExp);
+        scans.CreateListener(nameof(AddArchetypeExpNative), OnArchetypeExpFound);
+
+        scans.AddScan("MoneyGainNative", NativePatterns.MoneyGain);
+        scans.CreateListener("MoneyGainNative", OnMoneyGainFound);
+
+        scans.AddScan("MagGainNative", NativePatterns.MagGain);
+        scans.CreateListener("MagGainNative", OnMagGainFound);
+
+        _logger.WriteLine($"[{Owner}] Native reward scans registered. Waiting for sigscan…");
     }
 
     public void UpdateConfig(Config config) => _config = config;
+
+    private void OnCharacterExpFound(nint address)
+    {
+        _characterExpHook = _hooks.CreateHook<AddCharacterExpNative>(AddCharacterExpImpl, address).Activate();
+        HookReady("Character EXP", address);
+    }
+
+    private void OnArchetypeExpFound(nint address)
+    {
+        _archetypeExpHook = _hooks.CreateHook<AddArchetypeExpNative>(AddArchetypeExpImpl, address).Activate();
+        HookReady("Archetype EXP", address);
+    }
+
+    private void OnMoneyGainFound(nint address)
+    {
+        var call = _hooks.Utilities.GetAbsoluteCallMnemonics(ScaleMoneyDeltaImpl, out _moneyScaleWrapper);
+        _moneyAsmHook = CreateDeltaAsmHook(address, call, "Money");
+        HookReady("Money gain", address);
+    }
+
+    private void OnMagGainFound(nint address)
+    {
+        var call = _hooks.Utilities.GetAbsoluteCallMnemonics(ScaleMagDeltaImpl, out _magScaleWrapper);
+        _magAsmHook = CreateDeltaAsmHook(address, call, "MAG");
+        HookReady("MAG gain", address);
+    }
+
+    private IAsmHook CreateDeltaAsmHook(nint address, string callMnemonic, string label)
+    {
+        // Unique labels per hook so FASM does not collide when both money and MAG install.
+        var skip = $"MetaphorRewardsNoScale_{label}";
+        var asm = new[]
+        {
+            "use64",
+            "cmp ecx, 0",
+            $"jle {skip}",
+            "push rax",
+            "push rdx",
+            "push r8",
+            "push r9",
+            "push r10",
+            "push r11",
+            "sub rsp, 0x20",
+            "mov eax, ecx",
+            "mov ecx, eax",
+            callMnemonic,
+            "mov ecx, eax",
+            "add rsp, 0x20",
+            "pop r11",
+            "pop r10",
+            "pop r9",
+            "pop r8",
+            "pop rdx",
+            "pop rax",
+            $"{skip}:",
+        };
+
+        _logger.WriteLine($"[{Owner}] Installing {label} asm hook…");
+        return _hooks.CreateAsmHook(asm, (long)address, AsmHookBehaviour.ExecuteFirst).Activate();
+    }
+
+    private void HookReady(string name, nint address)
+    {
+        _hooksReady++;
+        _logger.WriteLine($"[{Owner}] Hooked {name} @ 0x{address:X} ({_hooksReady}/4)");
+        if (_hooksReady >= 4)
+            _logger.WriteLine($"[{Owner}] All native reward hooks active.");
+    }
 
     private void SeqCallBattleImpl(int param1)
     {
@@ -58,74 +148,58 @@ internal sealed class RewardsService
         _seqCallBattle.Hook!.OriginalFunction(param1);
     }
 
-    private byte AddMoneyImpl(int amount)
+    private void AddCharacterExpImpl(nint actor, int amount, byte flag)
     {
-        var scaled = ScaleAmount(amount, _config.MultiplyMoney, "AddMoney");
-        return _addMoney.Hook!.OriginalFunction(scaled);
+        MarkRewardMoment(amount);
+        var scaled = ScaleAmount(amount, _config.MultiplyCharacterExp, "CharacterEXP");
+        _characterExpHook!.OriginalFunction(actor, scaled, flag);
     }
 
-    private byte AddMagImpl(int amount)
+    private void AddArchetypeExpImpl(nint a, nint b, int amount, byte flag)
     {
-        var scaled = ScaleAmount(amount, _config.MultiplyMag, "AddMag");
-        return _addMag.Hook!.OriginalFunction(scaled);
+        MarkRewardMoment(amount);
+        var scaled = ScaleAmount(amount, _config.MultiplyArchetypeExp, "ArchetypeEXP");
+        _archetypeExpHook!.OriginalFunction(a, b, scaled, flag);
     }
 
-    private byte ExpAddCharacterHeroImpl(int amount)
+    private int ScaleMoneyDeltaImpl(int amount)
     {
-        var scaled = ScaleAmount(amount, _config.MultiplyCharacterExp, "Exp_Add_Character_Hero");
-        return _expHero.Hook!.OriginalFunction(scaled);
+        MarkRewardMoment(amount);
+        return amount <= 0 ? amount : ScaleAmount(amount, _config.MultiplyMoney, "Money");
     }
 
-    private byte ExpAddCharacterAllImpl(int amount, byte param2)
+    private int ScaleMagDeltaImpl(int amount)
     {
-        var scaled = ScaleAmount(amount, _config.MultiplyCharacterExp, "Exp_Add_Character_All");
-        return _expAll.Hook!.OriginalFunction(scaled, param2);
+        MarkRewardMoment(amount);
+        return amount <= 0 ? amount : ScaleAmount(amount, _config.MultiplyMag, "MAG");
     }
 
-    private byte ExpAddClassHeroImpl(int amount, int category)
+    private void MarkRewardMoment(int amount)
     {
-        var scaled = ScaleAmount(amount, _config.MultiplyArchetypeExp, "Exp_Add_Class_Category_Hero");
-        return _aexpHero.Hook!.OriginalFunction(scaled, category);
-    }
-
-    private byte ExpAddClassAllImpl(int amount, int category)
-    {
-        var scaled = ScaleAmount(amount, _config.MultiplyArchetypeExp, "Exp_Add_Class_Category_All");
-        return _aexpAll.Hook!.OriginalFunction(scaled, category);
-    }
-
-    private byte AddBagItemImpl(int itemId, byte amount, nint param3, nint param4)
-    {
-        if (_config.ItemDropHandling == DropHandling.Off || !ShouldApplyMultiplier())
-            return _addBagItem.Hook!.OriginalFunction(itemId, amount, param3, param4);
-
-        var multiplier = GetActiveMultiplier();
-        if (multiplier <= 1.0 || amount <= 0)
-            return _addBagItem.Hook!.OriginalFunction(itemId, amount, param3, param4);
-
-        var scaled = ClampToByte((int)Math.Round(amount * multiplier));
-        if (_config.LogMultipliedRewards)
-            _logger.WriteLine($"[{Owner}] AddBagItem x{multiplier:0.##}: item {itemId} {amount} -> {scaled}");
-
-        return _addBagItem.Hook!.OriginalFunction(itemId, scaled, param3, param4);
+        if (amount > 0)
+        {
+            _seenBattle = true;
+            _postBattleGrace.Reset();
+        }
     }
 
     private int ScaleAmount(int amount, bool enabled, string label)
     {
-        if (!enabled || amount <= 0 || !ShouldApplyMultiplier())
+        if (!enabled || amount == 0 || !ShouldApplyMultiplier())
             return amount;
 
         var multiplier = GetActiveMultiplier();
-        if (multiplier <= 1.0)
+        if (Math.Abs(multiplier - 1.0) < 0.0001)
             return amount;
 
-        // Keep the same sign; battle payouts are positive.
         var scaled = (int)Math.Round(amount * multiplier);
-        if (scaled < amount)
-            scaled = amount; // never reduce on overflow/rounding quirks
+        if (amount > 0 && scaled < amount)
+            scaled = amount;
+        if (amount < 0 && scaled > amount)
+            scaled = amount;
 
         if (_config.LogMultipliedRewards)
-            _logger.WriteLine($"[{Owner}] {label} x{multiplier:0.##}: {amount} -> {scaled}");
+            _logger.WriteLine($"[{Owner}] {label} x{multiplier:0.##}: {amount} -> {scaled} (diff={ReadDifficulty()})");
 
         return scaled;
     }
@@ -137,30 +211,28 @@ internal sealed class RewardsService
 
         try
         {
-            var inBattle = _library.SeqExistBattle() != 0;
-            if (inBattle)
+            if (_library.SeqExistBattle() != 0)
             {
                 _seenBattle = true;
                 _postBattleGrace.Reset();
                 return true;
             }
-
-            if (_seenBattle)
-            {
-                if (!_postBattleGrace.IsRunning)
-                    _postBattleGrace.Restart();
-
-                if (_postBattleGrace.ElapsedMilliseconds <= Math.Max(0, _config.PostBattleGraceMs))
-                    return true;
-
-                _seenBattle = false;
-                _postBattleGrace.Reset();
-            }
         }
-        catch (Exception ex)
+        catch
         {
-            // Wrappers may not be ready on the very first frames.
-            _logger.WriteLine($"[{Owner}] SeqExistBattle check failed: {ex.Message}");
+            // Fall through to seen-battle grace / fail-open below.
+        }
+
+        if (_seenBattle)
+        {
+            if (!_postBattleGrace.IsRunning)
+                _postBattleGrace.Restart();
+
+            if (_postBattleGrace.ElapsedMilliseconds <= Math.Max(0, _config.PostBattleGraceMs))
+                return true;
+
+            _seenBattle = false;
+            _postBattleGrace.Reset();
         }
 
         return false;
@@ -168,8 +240,7 @@ internal sealed class RewardsService
 
     private double GetActiveMultiplier()
     {
-        var difficulty = ReadDifficulty();
-        return difficulty switch
+        return ReadDifficulty() switch
         {
             Difficulty.Storyteller => Math.Max(0, _config.StorytellerMultiplier),
             Difficulty.Easy => Math.Max(0, _config.EasyMultiplier),
@@ -190,12 +261,11 @@ internal sealed class RewardsService
         }
         catch
         {
-            // Fall through to counter 44.
+            // Fall through.
         }
 
         try
         {
-            // Counter 44 is the difficulty counter used by community tools.
             var value = _library.CounterGet(44);
             if (Enum.IsDefined(typeof(Difficulty), value))
                 return (Difficulty)value;
@@ -206,14 +276,5 @@ internal sealed class RewardsService
         }
 
         return Difficulty.Normal;
-    }
-
-    private static byte ClampToByte(int value)
-    {
-        if (value < 0)
-            return 0;
-        if (value > byte.MaxValue)
-            return byte.MaxValue;
-        return (byte)value;
     }
 }

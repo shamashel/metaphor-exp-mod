@@ -63,9 +63,9 @@ public class Config : Configurable<Config>
 
     [Category("Scope")]
     [DisplayName("Combat Rewards Only")]
-    [Description("When enabled, multipliers apply only while a battle exists (or briefly after). Disable to multiply all AddMoney/AddMag/Exp script grants.")]
-    [DefaultValue(true)]
-    public bool CombatRewardsOnly { get; set; } = true;
+    [Description("When enabled, try to limit multipliers to battle payouts (battle flag / short grace). Default off so story bosses and result screens always get the difficulty bonus.")]
+    [DefaultValue(false)]
+    public bool CombatRewardsOnly { get; set; } = false;
 
     [Category("Scope")]
     [DisplayName("Post-Battle Grace (ms)")]
@@ -75,9 +75,9 @@ public class Config : Configurable<Config>
 
     [Category("Debug")]
     [DisplayName("Log Multiplied Rewards")]
-    [Description("Write a line to the Reloaded log whenever a reward is multiplied.")]
-    [DefaultValue(false)]
-    public bool LogMultipliedRewards { get; set; } = false;
+    [Description("Write a line to the Reloaded log whenever a reward is multiplied. Useful to confirm hooks on Hard (expect ~750 EXP for Grius).")]
+    [DefaultValue(true)]
+    public bool LogMultipliedRewards { get; set; } = true;
 }
 
 public enum DropHandling

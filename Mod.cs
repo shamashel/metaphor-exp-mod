@@ -37,6 +37,12 @@ public class Mod : ModBase
         Debugger.Launch();
 #endif
 
+        if (_hooks is null)
+        {
+            _logger.WriteLine($"[{NAME}] Reloaded.Hooks is missing.");
+            return;
+        }
+
         if (!_modLoader.GetController<ISharedScans>().TryGetTarget(out var scans) || scans is null)
         {
             _logger.WriteLine($"[{NAME}] SharedScans is missing. Enable SharedScans.Reloaded.");
@@ -49,8 +55,8 @@ public class Mod : ModBase
             return;
         }
 
-        _rewards = new RewardsService(scans, library, _logger, _configuration);
-        _logger.WriteLine($"[{NAME}] Loaded. Normal x{_configuration.NormalMultiplier}, Hard x{_configuration.HardMultiplier}.");
+        _rewards = new RewardsService(scans, library, _hooks, _logger, _configuration);
+        _logger.WriteLine($"[{NAME}] Loaded. Normal x{_configuration.NormalMultiplier}, Hard x{_configuration.HardMultiplier}. Watch the log for \"Hooked Character EXP\".");
     }
 
     public override void ConfigurationUpdated(Config configuration)
