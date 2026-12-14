@@ -30,7 +30,13 @@ public class Configurator : IConfiguratorV3
 
     private IUpdatableConfigurable[] MakeConfigurations()
     {
-        _configurations = _configuratorMixin.MakeConfigurations(ConfigFolder!);
+        // Reloaded can call GetConfigurations() with a null config directory when it
+        // fails to resolve the user-config path (e.g. OneDrive/junction installs).
+        // Fall back so Configure Mod does not crash on Path.Combine(null, ...).
+        var configFolder = ResolveConfigFolder();
+        ConfigFolder ??= configFolder;
+
+        _configurations = _configuratorMixin.MakeConfigurations(configFolder);
 
         // Add self-updating to configurations.
         for (int x = 0; x < Configurations.Length; x++)
@@ -43,6 +49,23 @@ public class Configurator : IConfiguratorV3
         }
 
         return _configurations;
+    }
+
+    private string ResolveConfigFolder()
+    {
+        if (!string.IsNullOrWhiteSpace(ConfigFolder))
+            return ConfigFolder;
+
+        if (!string.IsNullOrWhiteSpace(ModFolder))
+            return ModFolder;
+
+        var fallback = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+            "Reloaded-Mod-Loader-II",
+            "UserConfigs",
+            "Metaphor.DifficultyRewards");
+        Directory.CreateDirectory(fallback);
+        return fallback;
     }
 
     public Configurator() { }
@@ -72,7 +95,11 @@ public class Configurator : IConfiguratorV3
     /// <summary>
     /// Sets the config directory for the Configurator.
     /// </summary>
-    public void SetConfigDirectory(string configDirectory) => ConfigFolder = configDirectory;
+    public void SetConfigDirectory(string configDirectory)
+    {
+        if (!string.IsNullOrWhiteSpace(configDirectory))
+            ConfigFolder = configDirectory;
+    }
 
     /// <summary>
     /// Specifies additional context for the configurator.

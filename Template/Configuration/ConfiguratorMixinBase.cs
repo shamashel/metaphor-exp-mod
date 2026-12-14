@@ -15,6 +15,17 @@ public class ConfiguratorMixinBase
     /// <param name="configFolder">Folder storing the configuration.</param>
     public virtual IUpdatableConfigurable[] MakeConfigurations(string configFolder)
     {
+        if (string.IsNullOrWhiteSpace(configFolder))
+        {
+            configFolder = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                "Reloaded-Mod-Loader-II",
+                "UserConfigs",
+                "Metaphor.DifficultyRewards");
+        }
+
+        Directory.CreateDirectory(configFolder);
+
         // You can add any Configurable here.
         return new IUpdatableConfigurable[]
         {

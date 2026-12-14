@@ -8,7 +8,7 @@ This project is a native Reloaded II mod that hooks the same gameplay idea throu
 
 ## Install (players)
 
-1. Download **`Metaphor.DifficultyRewards-1.0.0.zip`** from the [latest release](https://github.com/shamashel/metaphor-exp-mod/releases/latest).
+1. Download **`Metaphor.DifficultyRewards-1.0.1.zip`** from the [latest release](https://github.com/shamashel/metaphor-exp-mod/releases/latest).
 2. Open [Reloaded II](https://reloaded-project.github.io/Reloaded-II/) and make sure *Metaphor: ReFantazio* is added as `METAPHOR.exe`.
 3. Click **Download Mods**, then drag the `.zip` onto the Reloaded window  
    (or extract the zip so you get a `Metaphor.DifficultyRewards` folder inside your Reloaded `Mods` directory).
@@ -68,7 +68,7 @@ dotnet build -c Release
 Output:
 
 - Mod folder: `bin/Mods/Metaphor.DifficultyRewards/`
-- Installable package: `dist/Metaphor.DifficultyRewards-1.0.0.zip`
+- Installable package: `dist/Metaphor.DifficultyRewards-1.0.1.zip`
 
 ## Notes / differences from the ASI
 

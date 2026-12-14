@@ -2,7 +2,7 @@
   "ModId": "Metaphor.DifficultyRewards",
   "ModName": "Justified Difficulty Rewards",
   "ModAuthor": "Cursor Agent",
-  "ModVersion": "1.0.0",
+  "ModVersion": "1.0.1",
   "ModDescription": "Reloaded II port of difficulty-based combat reward multipliers for Metaphor: ReFantazio. By default: 2x on Normal, 3x on Hard (EXP, aEXP, MAG, Reeve, item drop quantity).",
   "ModDll": "Metaphor.DifficultyRewards.dll",
   "ModIcon": "Preview.png",
