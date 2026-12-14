@@ -56,34 +56,16 @@ public class Config : Configurable<Config>
     public bool MultiplyArchetypeExp { get; set; } = true;
 
     [Category("What to Multiply")]
-    [DisplayName("Item Drop Handling")]
-    [Description("Off: do nothing. MultiplyQuantity: when an item is granted during/after battle, multiply the stack size. True drop-rate patching needs native signatures from the ASI.")]
-    [DefaultValue(DropHandling.MultiplyQuantity)]
-    public DropHandling ItemDropHandling { get; set; } = DropHandling.MultiplyQuantity;
-
-    [Category("Scope")]
-    [DisplayName("Combat Rewards Only")]
-    [Description("When enabled, try to limit multipliers to battle payouts (battle flag / short grace). Default off so story bosses and result screens always get the difficulty bonus.")]
+    [DisplayName("Hook Money and MAG (experimental)")]
+    [Description("Off by default. Mid-function money/MAG hooks crashed some setups when starting combat. Leave off unless you want to test Reeve/MAG multipliers.")]
     [DefaultValue(false)]
-    public bool CombatRewardsOnly { get; set; } = false;
-
-    [Category("Scope")]
-    [DisplayName("Post-Battle Grace (ms)")]
-    [Description("Keep treating rewards as combat rewards for this long after SeqExistBattle becomes false, so result-screen payouts still count.")]
-    [DefaultValue(8000)]
-    public int PostBattleGraceMs { get; set; } = 8000;
+    public bool HookMoneyAndMag { get; set; } = false;
 
     [Category("Debug")]
     [DisplayName("Log Multiplied Rewards")]
     [Description("Write a line to the Reloaded log whenever a reward is multiplied. Useful to confirm hooks on Hard (expect ~750 EXP for Grius).")]
     [DefaultValue(true)]
     public bool LogMultipliedRewards { get; set; } = true;
-}
-
-public enum DropHandling
-{
-    Off,
-    MultiplyQuantity
 }
 
 /// <summary>
