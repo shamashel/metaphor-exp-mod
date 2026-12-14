@@ -1,0 +1,9 @@
+bin/
+obj/
+dist/stage/
+dist/*.7z
+.vs/
+*.user
+*.suo
+.idea/
+**/Config.json

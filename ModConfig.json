@@ -1,0 +1,69 @@
+{
+  "ModId": "Metaphor.DifficultyRewards",
+  "ModName": "Justified Difficulty Rewards",
+  "ModAuthor": "Cursor Agent",
+  "ModVersion": "1.0.0",
+  "ModDescription": "Reloaded II port of difficulty-based combat reward multipliers for Metaphor: ReFantazio. By default: 2x on Normal, 3x on Hard (EXP, aEXP, MAG, Reeve, item drop quantity).",
+  "ModDll": "Metaphor.DifficultyRewards.dll",
+  "ModIcon": "Preview.png",
+  "ModR2RManagedDll32": "x86/Metaphor.DifficultyRewards.dll",
+  "ModR2RManagedDll64": "x64/Metaphor.DifficultyRewards.dll",
+  "ModNativeDll32": "",
+  "ModNativeDll64": "",
+  "IsLibrary": false,
+  "ReleaseMetadataFileName": "Metaphor.DifficultyRewards.ReleaseMetadata.json",
+  "PluginData": {
+    "GitHubDependencies": {
+      "IdToConfigMap": {
+        "MF.Toolkit.Reloaded": {
+          "Config": {
+            "UserName": "RyoTune",
+            "RepositoryName": "MF.Toolkit",
+            "UseReleaseTag": false,
+            "AssetFileName": "Mod.zip"
+          },
+          "ReleaseMetadataName": "MF.Toolkit.Reloaded.ReleaseMetadata.json"
+        },
+        "SharedScans.Reloaded": {
+          "Config": {
+            "UserName": "RyoTune",
+            "RepositoryName": "SharedScans",
+            "UseReleaseTag": false,
+            "AssetFileName": "Mod.zip"
+          },
+          "ReleaseMetadataName": "SharedScans.Reloaded.ReleaseMetadata.json"
+        },
+        "Reloaded.Memory.SigScan.ReloadedII": {
+          "Config": {
+            "UserName": "Reloaded-Project",
+            "RepositoryName": "Reloaded.Memory.SigScan",
+            "UseReleaseTag": false,
+            "AssetFileName": "Mod.zip"
+          },
+          "ReleaseMetadataName": "Reloaded.Memory.SigScan.ReloadedII.ReleaseMetadata.json"
+        },
+        "reloaded.sharedlib.hooks": {
+          "Config": {
+            "UserName": "Sewer56",
+            "RepositoryName": "Reloaded.SharedLib.Hooks.ReloadedII",
+            "UseReleaseTag": true,
+            "AssetFileName": "reloaded.sharedlib.hooks.zip"
+          },
+          "ReleaseMetadataName": "Sewer56.Update.ReleaseMetadata.json"
+        }
+      }
+    }
+  },
+  "IsUniversalMod": false,
+  "ModDependencies": [
+    "reloaded.sharedlib.hooks",
+    "SharedScans.Reloaded",
+    "Reloaded.Memory.SigScan.ReloadedII",
+    "MF.Toolkit.Reloaded"
+  ],
+  "OptionalDependencies": [],
+  "SupportedAppId": [
+    "metaphor.exe"
+  ],
+  "ProjectUrl": "https://github.com/shamashel/metaphor-exp-mod"
+}
