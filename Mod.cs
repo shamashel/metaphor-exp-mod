@@ -56,7 +56,7 @@ public class Mod : ModBase
         }
 
         _rewards = new RewardsService(scans, library, _hooks, _logger, _configuration);
-        _logger.WriteLine($"[{NAME}] Loaded. Normal x{_configuration.NormalMultiplier}, Hard x{_configuration.HardMultiplier}. Watch the log for \"Hooked Character EXP\".");
+        _logger.WriteLine($"[{NAME}] Loaded v{_modConfig.ModVersion}. Normal x{_configuration.NormalMultiplier}, Hard x{_configuration.HardMultiplier}. Expect Money/MAG hooks; native EXP off by default.");
     }
 
     public override void ConfigurationUpdated(Config configuration)

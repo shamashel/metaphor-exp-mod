@@ -6,11 +6,18 @@ namespace Metaphor.DifficultyRewards.Rewards;
 /// </summary>
 internal static class NativePatterns
 {
-    /// <summary>Function prologue; EDX = character EXP amount.</summary>
+    /// <summary>
+    /// Short function prologue CE uses for "Character EXP" (EDX = amount).
+    /// On Denuvo Steam builds this often matches a mid-combat sync helper first —
+    /// only safe with strict reward-window gating.
+    /// </summary>
     public const string CharacterExp =
         "40 53 41 56 41 57 48 83 EC ?? 45 0F B6 F8";
 
-    /// <summary>Function prologue; R8D = archetype EXP amount.</summary>
+    /// <summary>
+    /// Short function prologue CE uses for "Archetype EXP" (R8D = amount).
+    /// Reject misaligned hits — Denuvo can match mid-instruction.
+    /// </summary>
     public const string ArchetypeExp =
         "48 89 6C 24 18 56 57 41 57 48 81 EC ?? ?? 00 00 45 0F B6 F9";
 

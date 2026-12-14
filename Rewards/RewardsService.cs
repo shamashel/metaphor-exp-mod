@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using MF.Toolkit.Interfaces.Library;
 using Metaphor.DifficultyRewards.Configuration;
@@ -5,17 +6,21 @@ using Reloaded.Hooks.Definitions;
 using Reloaded.Hooks.Definitions.Enums;
 using Reloaded.Mod.Interfaces;
 using SharedScans.Interfaces;
+using static MF.Toolkit.Interfaces.Library.MetaphorDefinitions;
 
 namespace Metaphor.DifficultyRewards.Rewards;
 
 /// <summary>
-/// Scales native battle rewards. Uses CE-style ExecuteFirst asm hooks for EXP
-/// (modify the amount register, then run the original prologue) — not full
-/// function replacements, and not a SeqCallBattle hook (that crashed on attack).
+/// Scales battle rewards. Money/MAG use unique CE offset AOBs (safe on Denuvo Steam).
+/// Native Character/Archetype EXP AOBs are optional and strict-gated — the short CE
+/// prologues false-positive on a mid-combat sync function and crash if left open.
 /// </summary>
 internal sealed class RewardsService
 {
     public const string Owner = "Metaphor.DifficultyRewards";
+
+    /// <summary>CE trainer caps one enemy's multiplied reward at 65535.</summary>
+    private const int MaxRewardAmount = 65535;
 
     private readonly ILogger _logger;
     private readonly IMetaphorLibrary _library;
@@ -32,6 +37,14 @@ internal sealed class RewardsService
     private IReverseWrapper<ScaleInt>? _scaleMoneyWrapper;
     private IReverseWrapper<ScaleInt>? _scaleMagWrapper;
 
+    private HookContainer<AddMoney>? _addMoney;
+    private HookContainer<AddMag>? _addMag;
+    private HookContainer<Exp_Add_Character_Hero>? _expHero;
+    private HookContainer<Exp_Add_Character_All>? _expAll;
+    private HookContainer<Exp_Add_Class_Category_Hero>? _aexpHero;
+    private HookContainer<Exp_Add_Class_Category_All>? _aexpAll;
+
+    private readonly Stopwatch _rewardWindow = new();
     private int _hooksReady;
 
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
@@ -49,15 +62,20 @@ internal sealed class RewardsService
         _logger = logger;
         _config = config;
 
-        // Character EXP: amount in EDX at function entry (CE trainer).
-        scans.AddScan("NativeCharacterExp", NativePatterns.CharacterExp);
-        scans.CreateListener("NativeCharacterExp", OnCharacterExpFound);
+        if (_config.HookNativeExp)
+        {
+            scans.AddScan("NativeCharacterExp", NativePatterns.CharacterExp);
+            scans.CreateListener("NativeCharacterExp", OnCharacterExpFound);
 
-        // Archetype EXP: amount in R8D at function entry (CE trainer).
-        scans.AddScan("NativeArchetypeExp", NativePatterns.ArchetypeExp);
-        scans.CreateListener("NativeArchetypeExp", OnArchetypeExpFound);
+            scans.AddScan("NativeArchetypeExp", NativePatterns.ArchetypeExp);
+            scans.CreateListener("NativeArchetypeExp", OnArchetypeExpFound);
+            _logger.WriteLine($"[{Owner}] Native EXP scans ON (strict={_config.StrictExpScaling}).");
+        }
+        else
+        {
+            _logger.WriteLine($"[{Owner}] Native EXP AOBs disabled (crash-safe). Money/MAG still scale.");
+        }
 
-        // Money / MAG mid-function hooks are optional — they were crash-prone.
         if (_config.HookMoneyAndMag)
         {
             scans.AddScan("MoneyGainNative", NativePatterns.MoneyGain);
@@ -68,20 +86,36 @@ internal sealed class RewardsService
         }
         else
         {
-            _logger.WriteLine($"[{Owner}] Money/MAG native hooks disabled (safer). EXP-only mode.");
+            _logger.WriteLine($"[{Owner}] Money/MAG native hooks disabled.");
         }
 
-        _logger.WriteLine($"[{Owner}] Native EXP scans registered. Waiting for sigscan…");
+        if (_config.HookScriptRewards)
+        {
+            _addMoney = scans.CreateHook<AddMoney>(AddMoneyImpl, Owner);
+            _addMag = scans.CreateHook<AddMag>(AddMagImpl, Owner);
+            _expHero = scans.CreateHook<Exp_Add_Character_Hero>(ExpAddCharacterHeroImpl, Owner);
+            _expAll = scans.CreateHook<Exp_Add_Character_All>(ExpAddCharacterAllImpl, Owner);
+            _aexpHero = scans.CreateHook<Exp_Add_Class_Category_Hero>(ExpAddClassHeroImpl, Owner);
+            _aexpAll = scans.CreateHook<Exp_Add_Class_Category_All>(ExpAddClassAllImpl, Owner);
+            _logger.WriteLine($"[{Owner}] Script reward hooks registered (Exp_Add / AddMoney / AddMag).");
+        }
+
+        _logger.WriteLine($"[{Owner}] Waiting for sigscan…");
     }
 
     public void UpdateConfig(Config config) => _config = config;
 
     private void OnCharacterExpFound(nint address)
     {
+        if (!IsLikelyFunctionStart(address))
+        {
+            _logger.WriteLine($"[{Owner}] Rejected Character EXP @ 0x{address:X} (misaligned).");
+            return;
+        }
+
         try
         {
             var call = _hooks.Utilities.GetAbsoluteCallMnemonics(ScaleCharacterExpImpl, out _scaleCharacterExpWrapper);
-            // EDX = amount → pass in ECX for stdcall/Microsoft arg1 → write result back to EDX.
             var asm = new[]
             {
                 "use64",
@@ -114,10 +148,15 @@ internal sealed class RewardsService
 
     private void OnArchetypeExpFound(nint address)
     {
+        if (!IsLikelyFunctionStart(address))
+        {
+            _logger.WriteLine($"[{Owner}] Rejected Archetype EXP @ 0x{address:X} (misaligned — common Denuvo false positive).");
+            return;
+        }
+
         try
         {
             var call = _hooks.Utilities.GetAbsoluteCallMnemonics(ScaleArchetypeExpImpl, out _scaleArchetypeExpWrapper);
-            // R8D = amount → ECX → result back to R8D.
             var asm = new[]
             {
                 "use64",
@@ -150,6 +189,12 @@ internal sealed class RewardsService
 
     private void OnMoneyGainFound(nint address)
     {
+        if (!IsLikelyInstructionSite(address))
+        {
+            _logger.WriteLine($"[{Owner}] Rejected Money @ 0x{address:X} (misaligned).");
+            return;
+        }
+
         try
         {
             var call = _hooks.Utilities.GetAbsoluteCallMnemonics(ScaleMoneyImpl, out _scaleMoneyWrapper);
@@ -164,6 +209,12 @@ internal sealed class RewardsService
 
     private void OnMagGainFound(nint address)
     {
+        if (!IsLikelyInstructionSite(address))
+        {
+            _logger.WriteLine($"[{Owner}] Rejected MAG @ 0x{address:X} (misaligned).");
+            return;
+        }
+
         try
         {
             var call = _hooks.Utilities.GetAbsoluteCallMnemonics(ScaleMagImpl, out _scaleMagWrapper);
@@ -191,7 +242,6 @@ internal sealed class RewardsService
             "push r10",
             "push r11",
             "sub rsp, 0x20",
-            // ecx already holds the delta
             callMnemonic,
             "mov ecx, eax",
             "add rsp, 0x20",
@@ -213,17 +263,122 @@ internal sealed class RewardsService
         _logger.WriteLine($"[{Owner}] Hooked {name} @ 0x{address:X}");
     }
 
+    private static bool IsLikelyFunctionStart(nint address)
+        // MSVC x64 functions are typically 16-byte aligned.
+        => (address & 0xF) == 0;
+
+    private static bool IsLikelyInstructionSite(nint address)
+        => (address & 0x3) == 0;
+
+    private void OpenRewardWindow(int amount)
+    {
+        if (amount <= 0)
+            return;
+
+        _rewardWindow.Restart();
+    }
+
+    private bool IsRewardWindowOpen()
+    {
+        if (!_rewardWindow.IsRunning)
+            return false;
+
+        var ms = Math.Max(0, _config.RewardWindowMs);
+        if (_rewardWindow.ElapsedMilliseconds <= ms)
+            return true;
+
+        _rewardWindow.Reset();
+        return false;
+    }
+
     private int ScaleCharacterExpImpl(int amount)
-        => ScaleAmount(amount, _config.MultiplyCharacterExp, "CharacterEXP");
+    {
+        if (!ShouldScaleNativeExp(amount))
+            return amount;
+
+        return ScaleAmount(amount, _config.MultiplyCharacterExp, "CharacterEXP");
+    }
 
     private int ScaleArchetypeExpImpl(int amount)
-        => ScaleAmount(amount, _config.MultiplyArchetypeExp, "ArchetypeEXP");
+    {
+        if (!ShouldScaleNativeExp(amount))
+            return amount;
+
+        return ScaleAmount(amount, _config.MultiplyArchetypeExp, "ArchetypeEXP");
+    }
+
+    private bool ShouldScaleNativeExp(int amount)
+    {
+        if (!_config.StrictExpScaling)
+            return amount > 0 && amount <= MaxRewardAmount;
+
+        // Mid-combat false positive passed huge totals and negatives; never touch those.
+        if (amount <= 0 || amount > MaxRewardAmount)
+            return false;
+
+        // Only scale while a money/MAG gain just happened (battle payout path).
+        return IsRewardWindowOpen();
+    }
 
     private int ScaleMoneyImpl(int amount)
-        => amount <= 0 ? amount : ScaleAmount(amount, _config.MultiplyMoney, "Money");
+    {
+        if (amount <= 0)
+            return amount;
+
+        OpenRewardWindow(amount);
+        return ScaleAmount(amount, _config.MultiplyMoney, "Money");
+    }
 
     private int ScaleMagImpl(int amount)
-        => amount <= 0 ? amount : ScaleAmount(amount, _config.MultiplyMag, "MAG");
+    {
+        if (amount <= 0)
+            return amount;
+
+        OpenRewardWindow(amount);
+        return ScaleAmount(amount, _config.MultiplyMag, "MAG");
+    }
+
+    private byte AddMoneyImpl(int amount)
+    {
+        if (amount > 0)
+            OpenRewardWindow(amount);
+
+        var scaled = ScaleAmount(amount, _config.MultiplyMoney, "Script.AddMoney");
+        return _addMoney!.Hook!.OriginalFunction(scaled);
+    }
+
+    private byte AddMagImpl(int amount)
+    {
+        if (amount > 0)
+            OpenRewardWindow(amount);
+
+        var scaled = ScaleAmount(amount, _config.MultiplyMag, "Script.AddMag");
+        return _addMag!.Hook!.OriginalFunction(scaled);
+    }
+
+    private byte ExpAddCharacterHeroImpl(int amount)
+    {
+        var scaled = ScaleAmount(amount, _config.MultiplyCharacterExp, "Script.Exp_Add_Character_Hero");
+        return _expHero!.Hook!.OriginalFunction(scaled);
+    }
+
+    private byte ExpAddCharacterAllImpl(int amount, byte param2)
+    {
+        var scaled = ScaleAmount(amount, _config.MultiplyCharacterExp, "Script.Exp_Add_Character_All");
+        return _expAll!.Hook!.OriginalFunction(scaled, param2);
+    }
+
+    private byte ExpAddClassHeroImpl(int amount, int category)
+    {
+        var scaled = ScaleAmount(amount, _config.MultiplyArchetypeExp, "Script.Exp_Add_Class_Category_Hero");
+        return _aexpHero!.Hook!.OriginalFunction(scaled, category);
+    }
+
+    private byte ExpAddClassAllImpl(int amount, int category)
+    {
+        var scaled = ScaleAmount(amount, _config.MultiplyArchetypeExp, "Script.Exp_Add_Class_Category_All");
+        return _aexpAll!.Hook!.OriginalFunction(scaled, category);
+    }
 
     private int ScaleAmount(int amount, bool enabled, string label)
     {
@@ -236,6 +391,8 @@ internal sealed class RewardsService
 
         var scaled = (int)Math.Round(amount * multiplier);
         if (amount > 0 && scaled < amount)
+            scaled = amount;
+        if (amount < 0 && scaled > amount)
             scaled = amount;
 
         if (_config.LogMultipliedRewards)
