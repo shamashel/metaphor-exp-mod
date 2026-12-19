@@ -1,10 +1,8 @@
-﻿using MF.Toolkit.Interfaces.Library;
-using Metaphor.DifficultyRewards.Configuration;
+﻿using Metaphor.DifficultyRewards.Configuration;
 using Metaphor.DifficultyRewards.Rewards;
 using Metaphor.DifficultyRewards.Template;
 using Reloaded.Hooks.ReloadedII.Interfaces;
 using Reloaded.Mod.Interfaces;
-using SharedScans.Interfaces;
 #if DEBUG
 using System.Diagnostics;
 #endif
@@ -43,20 +41,8 @@ public class Mod : ModBase
             return;
         }
 
-        if (!_modLoader.GetController<ISharedScans>().TryGetTarget(out var scans) || scans is null)
-        {
-            _logger.WriteLine($"[{NAME}] SharedScans is missing. Enable SharedScans.Reloaded.");
-            return;
-        }
-
-        if (!_modLoader.GetController<IMetaphorLibrary>().TryGetTarget(out var library) || library is null)
-        {
-            _logger.WriteLine($"[{NAME}] MF.Toolkit library is missing. Enable Metaphor Modding Toolkit.");
-            return;
-        }
-
-        _rewards = new RewardsService(scans, library, _hooks, _logger, _configuration);
-        _logger.WriteLine($"[{NAME}] Loaded v{_modConfig.ModVersion}. Normal x{_configuration.NormalMultiplier}, Hard x{_configuration.HardMultiplier}. Port of MetaphorRewards.asi patch layout.");
+        _rewards = new RewardsService(_hooks, _logger, _configuration);
+        _logger.WriteLine($"[{NAME}] Loaded v{_modConfig.ModVersion}. Flat x{_configuration.Multiplier:0.##} on EXP, aEXP, money, MAG, virtues, and attribute points.");
     }
 
     public override void ConfigurationUpdated(Config configuration)

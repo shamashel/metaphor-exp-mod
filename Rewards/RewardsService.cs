@@ -1,403 +1,329 @@
 using System.Runtime.InteropServices;
-using MF.Toolkit.Interfaces.Library;
 using Metaphor.DifficultyRewards.Configuration;
 using Reloaded.Hooks.Definitions;
 using Reloaded.Hooks.Definitions.Enums;
 using Reloaded.Mod.Interfaces;
-using SharedScans.Interfaces;
 
 namespace Metaphor.DifficultyRewards.Rewards;
 
 /// <summary>
-/// Ports MetaphorRewards.asi: find the unique Regicide drop signature, verify the
-/// four nearby reward epilogues, then scale EAX (rewards) / DI (drop rate) by difficulty.
-/// Falls back to CE money/MAG AOBs if the ASI layout is not present.
+/// Applies the same CE table hooks the user already verified, using in-process
+/// FPU multiply (no C# call on the hot path). Gains only; losses stay vanilla.
 /// </summary>
 internal sealed class RewardsService
 {
     public const string Owner = "Metaphor.DifficultyRewards";
 
+    private const int MultCharacterExp = 0;
+    private const int MultArchetypeExp = 1;
+    private const int MultMoney = 2;
+    private const int MultMag = 3;
+    private const int MultVirtue = 4;
+    private const int MultAttribute = 5;
+    private const int MultCount = 6;
+
     private readonly ILogger _logger;
-    private readonly IMetaphorLibrary _library;
     private readonly IReloadedHooks _hooks;
-    private readonly ISharedScans _scans;
     private Config _config;
 
-    private readonly List<IAsmHook> _asiHooks = [];
-    private IAsmHook? _moneyAsm;
-    private IAsmHook? _magAsm;
+    private readonly float[] _multipliers = new float[MultCount];
+    private readonly GCHandle _multiplierHandle;
+    private readonly nint _multiplierBase;
+    private readonly List<IAsmHook> _hooksInstalled = [];
 
-    private IReverseWrapper<ScaleInt>? _scaleRewardWrapper;
-    private IReverseWrapper<ScaleDrop>? _scaleDropWrapper;
-    private IReverseWrapper<ScaleInt>? _scaleMoneyWrapper;
-    private IReverseWrapper<ScaleInt>? _scaleMagWrapper;
-
-    private bool _asiLayoutActive;
-    private bool _fallbackArmed;
-
-    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-    private delegate int ScaleInt(int amount);
-
-    // difficulty in ECX, drop rate in EDX → scaled rate in EAX
-    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-    private delegate int ScaleDrop(int difficulty, int rate);
-
-    public RewardsService(
-        ISharedScans scans,
-        IMetaphorLibrary library,
-        IReloadedHooks hooks,
-        ILogger logger,
-        Config config)
+    public RewardsService(IReloadedHooks hooks, ILogger logger, Config config)
     {
-        _scans = scans;
-        _library = library;
         _hooks = hooks;
         _logger = logger;
         _config = config;
 
-        // Primary path: same sites MetaphorRewards.asi patches (relocatable via AOB).
-        scans.AddScan("AsiRegicideDrop", NativePatterns.RegicideDropDouble);
-        scans.CreateListener("AsiRegicideDrop", OnRegicideDropFound);
+        _multiplierHandle = GCHandle.Alloc(_multipliers, GCHandleType.Pinned);
+        _multiplierBase = _multiplierHandle.AddrOfPinnedObject();
+        WriteMultipliers();
 
-        // If the ASI signature never appears, arm CE money/MAG fallback after a short wait.
-        _ = Task.Run(ArmFallbackIfNeededAsync);
-
-        _logger.WriteLine($"[{Owner}] Scanning for MetaphorRewards.asi patch layout…");
+        _ = Task.Run(InstallWhenReadyAsync);
+        _logger.WriteLine($"[{Owner}] CE-style reward hooks queued. Multiplier x{_config.Multiplier:0.##}.");
     }
 
-    public void UpdateConfig(Config config) => _config = config;
-
-    private async Task ArmFallbackIfNeededAsync()
+    public void UpdateConfig(Config config)
     {
-        try
-        {
-            await Task.Delay(10_000).ConfigureAwait(false);
-            if (_asiLayoutActive || _fallbackArmed || !_config.HookMoneyAndMagFallback)
-                return;
-
-            ArmMoneyMagFallback();
-            _logger.WriteLine($"[{Owner}] ASI layout not found within 10s — CE Money/MAG fallback armed.");
-        }
-        catch (Exception ex)
-        {
-            _logger.WriteLine($"[{Owner}] Fallback arm FAILED: {ex.Message}");
-        }
+        _config = config;
+        WriteMultipliers();
+        _logger.WriteLine($"[{Owner}] Multipliers updated to x{_config.Multiplier:0.##}.");
     }
 
-    private void ArmMoneyMagFallback()
+    private void WriteMultipliers()
     {
-        if (_fallbackArmed || _asiLayoutActive)
-            return;
-
-        _fallbackArmed = true;
-        _scans.AddScan("MoneyGainNative", NativePatterns.MoneyGain);
-        _scans.CreateListener("MoneyGainNative", OnMoneyGainFound);
-        _scans.AddScan("MagGainNative", NativePatterns.MagGain);
-        _scans.CreateListener("MagGainNative", OnMagGainFound);
+        var value = (float)Math.Max(0, _config.Multiplier);
+        _multipliers[MultCharacterExp] = _config.MultiplyCharacterExp ? value : 1f;
+        _multipliers[MultArchetypeExp] = _config.MultiplyArchetypeExp ? value : 1f;
+        _multipliers[MultMoney] = _config.MultiplyMoney ? value : 1f;
+        _multipliers[MultMag] = _config.MultiplyMag ? value : 1f;
+        _multipliers[MultVirtue] = _config.MultiplyRoyalVirtues ? value : 1f;
+        _multipliers[MultAttribute] = _config.MultiplyAttributePoints ? value : 1f;
     }
 
-    private void OnRegicideDropFound(nint dropAddress)
+    private async Task InstallWhenReadyAsync()
     {
-        try
+        for (var attempt = 1; attempt <= 30; attempt++)
         {
-            if (_asiLayoutActive)
-                return;
-
-            if (!IsLikelyInstructionSite(dropAddress))
+            try
             {
-                _logger.WriteLine($"[{Owner}] Regicide drop sig @ 0x{dropAddress:X} misaligned — ignored.");
-                return;
-            }
-
-            var rewardSites = new List<nint>(NativePatterns.RewardEpilogueDeltasFromDrop.Length);
-            foreach (var delta in NativePatterns.RewardEpilogueDeltasFromDrop)
-            {
-                var site = dropAddress + delta;
-                if (!Matches(site, NativePatterns.RewardEpilogue))
-                {
-                    _logger.WriteLine(
-                        $"[{Owner}] ASI layout mismatch at drop{delta:+#x} (0x{site:X}) — epilogue not found.");
-                    if (_config.HookMoneyAndMagFallback)
-                        ArmMoneyMagFallback();
+                if (TryInstallAll())
                     return;
-                }
-
-                rewardSites.Add(site);
+            }
+            catch (Exception ex)
+            {
+                _logger.WriteLine($"[{Owner}] Scan attempt {attempt} failed: {ex.Message}");
             }
 
-            _logger.WriteLine($"[{Owner}] ASI layout matched. Drop @ 0x{dropAddress:X}; installing reward + drop hooks.");
-
-            foreach (var site in rewardSites)
-                InstallRewardEpilogueHook(site);
-
-            InstallDropRateHook(dropAddress);
-            _asiLayoutActive = true;
-
-            _moneyAsm?.Disable();
-            _magAsm?.Disable();
-
-            _logger.WriteLine($"[{Owner}] ASI-style hooks active (EXP / A-EXP / MAG / Reeve / Drop).");
+            await Task.Delay(500).ConfigureAwait(false);
         }
-        catch (Exception ex)
-        {
-            _logger.WriteLine($"[{Owner}] ASI-style install FAILED: {ex}");
-            if (_config.HookMoneyAndMagFallback)
-                ArmMoneyMagFallback();
-        }
+
+        _logger.WriteLine($"[{Owner}] Gave up waiting for CE reward patterns.");
     }
 
-    private void InstallRewardEpilogueHook(nint address)
+    private bool TryInstallAll()
     {
-        // EAX = computed reward. Scale it, then run original `add rsp, 0x28; ret`.
-        var call = _hooks.Utilities.GetAbsoluteCallMnemonics(ScaleRewardAmountImpl, out _scaleRewardWrapper);
+        if (_hooksInstalled.Count > 0)
+            return true;
+
+        var character = PickFunctionStart(ModuleScanner.FindAll(NativePatterns.CharacterExp), "Character EXP");
+        var archetype = PickFunctionStart(ModuleScanner.FindAll(NativePatterns.ArchetypeExp), "Archetype EXP");
+        var virtue = PickFunctionStart(ModuleScanner.FindAll(NativePatterns.RoyalVirtue), "Royal Virtue");
+        var moneyAdd = First(ModuleScanner.FindAll(NativePatterns.MoneyAdd), "Money add");
+        var moneyStore = First(ModuleScanner.FindAll(NativePatterns.MoneyStore), "Money store");
+        var magAdd = First(ModuleScanner.FindAll(NativePatterns.MagAdd), "MAG add");
+        var magStore = First(ModuleScanner.FindAll(NativePatterns.MagStore), "MAG store");
+        var attribute = First(ModuleScanner.FindAll(NativePatterns.AttributeStore), "Attribute store");
+
+        // Wait until the core CE sites exist. Denuvo may still be decrypting.
+        if (character == 0 || archetype == 0 || moneyAdd == 0 || magAdd == 0)
+            return false;
+
+        InstallRegisterScale(character, "edx", MultCharacterExp, "Character EXP", minHookLength: 14);
+        InstallRegisterScale(archetype, "r8d", MultArchetypeExp, "Archetype EXP", minHookLength: 16);
+
+        if (virtue != 0)
+            InstallRegisterScale(virtue, "edx", MultVirtue, "Royal Virtue", minHookLength: 18);
+
+        InstallPositiveEcxScale(moneyAdd, MultMoney, "Money add", minHookLength: 14);
+        InstallPositiveEcxScale(magAdd, MultMag, "MAG add", minHookLength: 14);
+
+        if (moneyStore != 0)
+            InstallMoneyOrMagStore(moneyStore, 0x22C58, MultMoney, "Money store", magCap: false);
+        if (magStore != 0)
+            InstallMoneyOrMagStore(magStore, 0x233FC, MultMag, "MAG store", magCap: true);
+        if (attribute != 0)
+            InstallAttributeStore(attribute);
+
+        _logger.WriteLine($"[{Owner}] Installed {_hooksInstalled.Count} CE-style hooks.");
+        return _hooksInstalled.Count > 0;
+    }
+
+    private nint PickFunctionStart(List<nint> hits, string label)
+    {
+        if (hits.Count == 0)
+            return 0;
+
+        _logger.WriteLine($"[{Owner}] {label} matches: {string.Join(", ", hits.Select(h => $"0x{h:X}"))}");
+
+        foreach (var hit in hits)
+        {
+            if ((hit & 0xF) != 0)
+                continue;
+
+            var prev = ReadByte(hit - 1);
+            if (prev is 0xCC or 0xC3 or 0xC2 or 0x90)
+                return hit;
+        }
+
+        foreach (var hit in hits)
+        {
+            if ((hit & 0xF) == 0)
+                return hit;
+        }
+
+        _logger.WriteLine($"[{Owner}] {label}: no aligned function start; skipping.");
+        return 0;
+    }
+
+    private nint First(List<nint> hits, string label)
+    {
+        if (hits.Count == 0)
+            return 0;
+
+        _logger.WriteLine($"[{Owner}] {label} matches: {string.Join(", ", hits.Select(h => $"0x{h:X}"))}");
+        return hits[0];
+    }
+
+    private void InstallRegisterScale(nint address, string register, int multIndex, string label, int minHookLength)
+    {
+        var skip = $"Skip_{label.Replace(" ", "")}";
+        var mult = MultAddress(multIndex);
         var asm = new[]
         {
             "use64",
-            "push rcx",
-            "push rdx",
-            "push r8",
-            "push r9",
-            "push r10",
-            "push r11",
-            "sub rsp, 0x20",
-            "mov ecx, eax",
-            call,
-            "add rsp, 0x20",
-            "pop r11",
-            "pop r10",
-            "pop r9",
-            "pop r8",
-            "pop rdx",
-            "pop rcx",
+            $"cmp {register}, 0",
+            $"jle {skip}",
+            "sub rsp, 8",
+            $"mov dword [rsp], {register}",
+            "fild dword [rsp]",
+            "push rax",
+            $"mov rax, 0x{mult:X}",
+            "fmul dword [rax]",
+            "pop rax",
+            "fistp dword [rsp]",
+            $"mov {register}, dword [rsp]",
+            "add rsp, 8",
+            $"{skip}:",
         };
 
-        var hook = _hooks.CreateAsmHook(asm, (long)address, AsmHookBehaviour.ExecuteFirst).Activate();
-        _asiHooks.Add(hook);
-        _logger.WriteLine($"[{Owner}] Hooked reward epilogue @ 0x{address:X}");
+        Activate(asm, address, label, minHookLength);
     }
 
-    private void InstallDropRateHook(nint address)
+    private void InstallPositiveEcxScale(nint address, int multIndex, string label, int minHookLength)
     {
-        // Original: cmp eax,4 / jne / add di,di. EAX=difficulty, DI=drop rate.
-        // Replace entirely (like the ASI) so Regicide's vanilla x2 is not double-applied.
-        var call = _hooks.Utilities.GetAbsoluteCallMnemonics(ScaleDropRateImpl, out _scaleDropWrapper);
-        var resume = _hooks.Utilities.GetAbsoluteJumpMnemonics(address + 8, is64bit: true);
-        var asm = new[]
-        {
-            "use64",
-            "push rcx",
-            "push rdx",
-            "push r8",
-            "push r9",
-            "push r10",
-            "push r11",
-            "sub rsp, 0x20",
-            "mov ecx, eax",
-            "movzx edx, di",
-            call,
-            "movzx edi, ax",
-            "add rsp, 0x20",
-            "pop r11",
-            "pop r10",
-            "pop r9",
-            "pop r8",
-            "pop rdx",
-            "pop rcx",
-            resume,
-        };
-
-        var hook = _hooks.CreateAsmHook(asm, (long)address, AsmHookBehaviour.DoNotExecuteOriginal).Activate();
-        _asiHooks.Add(hook);
-        _logger.WriteLine($"[{Owner}] Hooked drop rate @ 0x{address:X}");
-    }
-
-    private void OnMoneyGainFound(nint address)
-    {
-        if (_asiLayoutActive)
-            return;
-
-        if (!IsLikelyInstructionSite(address))
-            return;
-
-        try
-        {
-            var call = _hooks.Utilities.GetAbsoluteCallMnemonics(ScaleMoneyImpl, out _scaleMoneyWrapper);
-            _moneyAsm = CreatePositiveEcxAsmHook(address, call, "Money");
-            _logger.WriteLine($"[{Owner}] Fallback hooked Money @ 0x{address:X}");
-        }
-        catch (Exception ex)
-        {
-            _logger.WriteLine($"[{Owner}] Money hook FAILED: {ex}");
-        }
-    }
-
-    private void OnMagGainFound(nint address)
-    {
-        if (_asiLayoutActive)
-            return;
-
-        if (!IsLikelyInstructionSite(address))
-            return;
-
-        try
-        {
-            var call = _hooks.Utilities.GetAbsoluteCallMnemonics(ScaleMagImpl, out _scaleMagWrapper);
-            _magAsm = CreatePositiveEcxAsmHook(address, call, "MAG");
-            _logger.WriteLine($"[{Owner}] Fallback hooked MAG @ 0x{address:X}");
-        }
-        catch (Exception ex)
-        {
-            _logger.WriteLine($"[{Owner}] MAG hook FAILED: {ex}");
-        }
-    }
-
-    private IAsmHook CreatePositiveEcxAsmHook(nint address, string callMnemonic, string label)
-    {
-        var skip = $"MetaphorRewardsNoScale_{label}";
+        var skip = $"Skip_{label.Replace(" ", "")}";
+        var mult = MultAddress(multIndex);
         var asm = new[]
         {
             "use64",
             "cmp ecx, 0",
             $"jle {skip}",
+            "sub rsp, 8",
+            "mov dword [rsp], ecx",
+            "fild dword [rsp]",
             "push rax",
-            "push rdx",
-            "push r8",
-            "push r9",
-            "push r10",
-            "push r11",
-            "sub rsp, 0x20",
-            callMnemonic,
-            "mov ecx, eax",
-            "add rsp, 0x20",
-            "pop r11",
-            "pop r10",
-            "pop r9",
-            "pop r8",
-            "pop rdx",
+            $"mov rax, 0x{mult:X}",
+            "fmul dword [rax]",
             "pop rax",
+            "fistp dword [rsp]",
+            "mov ecx, dword [rsp]",
+            "add rsp, 8",
             $"{skip}:",
         };
 
-        return _hooks.CreateAsmHook(asm, (long)address, AsmHookBehaviour.ExecuteFirst).Activate();
+        Activate(asm, address, label, minHookLength);
     }
 
-    private static bool IsLikelyInstructionSite(nint address) => (address & 0x3) == 0;
-
-    private static bool Matches(nint address, ReadOnlySpan<byte> expected)
+    private void InstallMoneyOrMagStore(nint address, int fieldOffset, int multIndex, string label, bool magCap)
     {
-        if (address == 0)
-            return false;
+        // CE AOB2: ecx is the new stored total. Scale only the gained delta, leave losses alone.
+        var skip = $"Skip_{label.Replace(" ", "")}";
+        var gain = $"Gain_{label.Replace(" ", "")}";
+        var mult = MultAddress(multIndex);
+        var offset = fieldOffset.ToString("X");
+        var asm = new List<string>
+        {
+            "use64",
+            "push r14",
+            "xor r14, r14",
+            $"mov r14d, dword [rax+0x{offset}]",
+            "sub r14d, ecx",
+            "cmp r14d, 0",
+            $"jge {skip}",
+            $"{gain}:",
+            "neg r14d",
+            "sub rsp, 8",
+            "mov dword [rsp], r14d",
+            "fild dword [rsp]",
+            "push rax",
+            $"mov rax, 0x{mult:X}",
+            "fmul dword [rax]",
+            "pop rax",
+            "fistp dword [rsp]",
+            "mov r14d, dword [rsp]",
+            "add rsp, 8",
+            "neg r14d",
+            $"mov ecx, dword [rax+0x{offset}]",
+            "sub ecx, r14d",
+        };
 
+        if (magCap)
+        {
+            // MAG store path clamps to the cap already in the add path; keep the scaled total non-negative.
+            asm.Add("cmp ecx, 0");
+            asm.Add($"jge {skip}");
+            asm.Add("xor ecx, ecx");
+        }
+
+        asm.Add($"{skip}:");
+        asm.Add("pop r14");
+
+        // Steal the 6-byte mov, leave the trailing ret intact.
+        if (!Activate(asm.ToArray(), address, label, minHookLength: 6))
+            return;
+
+        if (ReadByte(address + 6) != 0xC3)
+            _logger.WriteLine($"[{Owner}] WARNING: {label} hook may have overwritten the ret at 0x{address + 6:X}.");
+    }
+
+    private void InstallAttributeStore(nint address)
+    {
+        // CE: only when r8d == 99. Scale gains (new value edx > current).
+        var skip = "Skip_Attribute";
+        var mult = MultAddress(MultAttribute);
+        var asm = new[]
+        {
+            "use64",
+            "cmp r8d, 99",
+            $"jne {skip}",
+            "push r14",
+            "xor r14, r14",
+            "mov r14d, dword [rax+r8*4+0x233F4]",
+            "sub r14d, edx",
+            "cmp r14d, 0",
+            "jge AttrDone",
+            "neg r14d",
+            "sub rsp, 8",
+            "mov dword [rsp], r14d",
+            "fild dword [rsp]",
+            "push rax",
+            $"mov rax, 0x{mult:X}",
+            "fmul dword [rax]",
+            "pop rax",
+            "fistp dword [rsp]",
+            "mov r14d, dword [rsp]",
+            "add rsp, 8",
+            "neg r14d",
+            "mov edx, dword [rax+r8*4+0x233F4]",
+            "sub edx, r14d",
+            "AttrDone:",
+            "pop r14",
+            $"{skip}:",
+        };
+
+        if (!Activate(asm, address, "Attribute store", minHookLength: 8))
+            return;
+
+        if (ReadByte(address + 8) != 0xC3)
+            _logger.WriteLine($"[{Owner}] WARNING: Attribute hook may have overwritten the ret at 0x{address + 8:X}.");
+    }
+
+    private bool Activate(string[] asm, nint address, string label, int minHookLength)
+    {
+        try
+        {
+            var hook = _hooks.CreateAsmHook(asm, (long)address, AsmHookBehaviour.ExecuteFirst, minHookLength).Activate();
+            _hooksInstalled.Add(hook);
+            _logger.WriteLine($"[{Owner}] Hooked {label} @ 0x{address:X}");
+            return true;
+        }
+        catch (Exception ex)
+        {
+            _logger.WriteLine($"[{Owner}] {label} hook FAILED @ 0x{address:X}: {ex.Message}");
+            return false;
+        }
+    }
+
+    private nint MultAddress(int index) => _multiplierBase + (index * sizeof(float));
+
+    private static byte ReadByte(nint address)
+    {
         unsafe
         {
-            var p = (byte*)address;
-            for (var i = 0; i < expected.Length; i++)
-            {
-                if (p[i] != expected[i])
-                    return false;
-            }
+            return *(byte*)address;
         }
-
-        return true;
-    }
-
-    private int ScaleRewardAmountImpl(int amount)
-    {
-        if (amount <= 0)
-            return amount;
-
-        return ScaleAmount(amount, "Reward");
-    }
-
-    private int ScaleDropRateImpl(int difficulty, int rate)
-    {
-        if (rate <= 0)
-            return rate;
-
-        // Match MetaphorRewards.asi drop stub: Normal x2, Hard x3, Regicide x3.
-        var multiplier = difficulty switch
-        {
-            (int)Difficulty.Normal => Math.Max(0, _config.NormalMultiplier),
-            (int)Difficulty.Hard => Math.Max(0, _config.HardMultiplier),
-            (int)Difficulty.Regicide => 3.0,
-            _ => 1.0
-        };
-
-        if (Math.Abs(multiplier - 1.0) < 0.0001)
-            return rate;
-
-        var scaled = (int)Math.Round(rate * multiplier);
-        if (scaled < rate)
-            scaled = rate;
-        if (scaled > 100)
-            scaled = 100;
-
-        if (_config.LogMultipliedRewards)
-            _logger.WriteLine($"[{Owner}] Drop x{multiplier:0.##}: {rate} -> {scaled} (diff={(Difficulty)difficulty})");
-
-        return scaled;
-    }
-
-    private int ScaleMoneyImpl(int amount)
-        => amount <= 0 ? amount : ScaleAmount(amount, "Money");
-
-    private int ScaleMagImpl(int amount)
-        => amount <= 0 ? amount : ScaleAmount(amount, "MAG");
-
-    private int ScaleAmount(int amount, string label)
-    {
-        if (amount == 0)
-            return amount;
-
-        // ASI reward stub only multiplies Normal (2) and Hard (3); Regicide stays 1× for EXP/money/MAG.
-        var difficulty = ReadDifficulty();
-        var multiplier = difficulty switch
-        {
-            Difficulty.Normal => Math.Max(0, _config.NormalMultiplier),
-            Difficulty.Hard => Math.Max(0, _config.HardMultiplier),
-            Difficulty.Storyteller => Math.Max(0, _config.StorytellerMultiplier),
-            Difficulty.Easy => Math.Max(0, _config.EasyMultiplier),
-            Difficulty.Regicide => Math.Max(0, _config.RegicideMultiplier),
-            _ => 1.0
-        };
-
-        if (Math.Abs(multiplier - 1.0) < 0.0001)
-            return amount;
-
-        var scaled = (int)Math.Round(amount * multiplier);
-        if (amount > 0 && scaled < amount)
-            scaled = amount;
-
-        if (_config.LogMultipliedRewards)
-            _logger.WriteLine($"[{Owner}] {label} x{multiplier:0.##}: {amount} -> {scaled} (diff={difficulty})");
-
-        return scaled;
-    }
-
-    private Difficulty ReadDifficulty()
-    {
-        try
-        {
-            var value = _library.GetDifficulty();
-            if (Enum.IsDefined(typeof(Difficulty), value))
-                return (Difficulty)value;
-        }
-        catch
-        {
-            // Fall through.
-        }
-
-        try
-        {
-            var value = _library.CounterGet(44);
-            if (Enum.IsDefined(typeof(Difficulty), value))
-                return (Difficulty)value;
-        }
-        catch
-        {
-            // Ignore.
-        }
-
-        return Difficulty.Normal;
     }
 }

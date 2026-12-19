@@ -2,8 +2,8 @@
   "ModId": "Metaphor.DifficultyRewards",
   "ModName": "Justified Difficulty Rewards",
   "ModAuthor": "Cursor Agent",
-  "ModVersion": "1.1.3",
-  "ModDescription": "Reloaded II port of MetaphorRewards.asi: 2x Normal / 3x Hard for EXP, A-EXP, MAG, Reeve, and drop rate.",
+  "ModVersion": "1.2.0",
+  "ModDescription": "3x Character EXP, Archetype EXP, money, MAG, royal virtues, and attribute points using the working CE table hooks.",
   "ModDll": "Metaphor.DifficultyRewards.dll",
   "ModIcon": "Preview.png",
   "ModR2RManagedDll32": "x86/Metaphor.DifficultyRewards.dll",
@@ -15,33 +15,6 @@
   "PluginData": {
     "GitHubDependencies": {
       "IdToConfigMap": {
-        "MF.Toolkit.Reloaded": {
-          "Config": {
-            "UserName": "RyoTune",
-            "RepositoryName": "MF.Toolkit",
-            "UseReleaseTag": false,
-            "AssetFileName": "Mod.zip"
-          },
-          "ReleaseMetadataName": "MF.Toolkit.Reloaded.ReleaseMetadata.json"
-        },
-        "SharedScans.Reloaded": {
-          "Config": {
-            "UserName": "RyoTune",
-            "RepositoryName": "SharedScans",
-            "UseReleaseTag": false,
-            "AssetFileName": "Mod.zip"
-          },
-          "ReleaseMetadataName": "SharedScans.Reloaded.ReleaseMetadata.json"
-        },
-        "Reloaded.Memory.SigScan.ReloadedII": {
-          "Config": {
-            "UserName": "Reloaded-Project",
-            "RepositoryName": "Reloaded.Memory.SigScan",
-            "UseReleaseTag": false,
-            "AssetFileName": "Mod.zip"
-          },
-          "ReleaseMetadataName": "Reloaded.Memory.SigScan.ReloadedII.ReleaseMetadata.json"
-        },
         "reloaded.sharedlib.hooks": {
           "Config": {
             "UserName": "Sewer56",
@@ -56,10 +29,7 @@
   },
   "IsUniversalMod": false,
   "ModDependencies": [
-    "reloaded.sharedlib.hooks",
-    "SharedScans.Reloaded",
-    "Reloaded.Memory.SigScan.ReloadedII",
-    "MF.Toolkit.Reloaded"
+    "reloaded.sharedlib.hooks"
   ],
   "OptionalDependencies": [],
   "SupportedAppId": [
